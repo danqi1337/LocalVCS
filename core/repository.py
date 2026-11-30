@@ -163,3 +163,45 @@ class Repository:
 
         return result
 
+    def restore(self, commit_id):
+        history = self.history()
+        selected = next(
+            (c for c in history if c["id"] == commit_id), None
+        )
+
+        if selected is None:
+            raise RepositoryError("Коммит не найден.")
+
+        latest_manifest = history[0]["manifest"] if history else {}
+        target_manifest = selected["manifest"]
+
+        for rel in set(latest_manifest) - set(target_manifest):
+            target = (self.root / rel).resolve()
+            if self.root not in target.parents:
+                raise RepositoryError("Недопустимый путь в снимке.")
+            if target.is_file() and not target.is_symlink():
+                target.unlink()
+
+        for rel, digest in target_manifest.items():
+            target = (self.root / rel).resolve()
+            if self.root not in target.parents:
+                raise RepositoryError("Недопустимый путь в снимке.")
+
+            source = self.objects / digest
+            if not source.is_file():
+                raise RepositoryError(f"Объект данных повреждён: {digest}")
+
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(source.read_bytes())
+
+    def read_commit_file(self, commit_id, relative_path):
+        selected = next(
+            (c for c in self.history() if c["id"] == commit_id), None
+        )
+
+        if selected is None or relative_path not in selected["manifest"]:
+            raise RepositoryError("Файл отсутствует в выбранном коммите.")
+
+        return (
+            self.objects / selected["manifest"][relative_path]
+        ).read_bytes()
