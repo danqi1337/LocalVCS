@@ -1,6 +1,8 @@
 
 import hashlib
 import json
+import os
+import tempfile
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -60,10 +62,19 @@ class Repository:
             raise RepositoryError("Не удалось прочитать метаданные репозитория.") from exc
 
     def _save_state(self, state):
+        temporary = None
         try:
-            self.state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.meta, delete=False) as stream:
+                temporary = Path(stream.name)
+                json.dump(state, stream, ensure_ascii=False, indent=2)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, self.state_path)
         except OSError as exc:
             raise RepositoryError("Не удалось сохранить метаданные репозитория.") from exc
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     def list_files(self):
         result = []
@@ -78,6 +89,32 @@ class Repository:
                 continue
             result.append(rel.as_posix())
         return sorted(result)
+
+    def file_statuses(self):
+        """Возвращает статусы файлов относительно последнего коммита."""
+        current = set(self.list_files())
+        indexed = set(self.indexed_files())
+
+        history = self.history()
+        latest = history[0]["manifest"] if history else {}
+        tracked = set(latest)
+
+        result = {}
+        for rel in sorted(current | tracked):
+            if rel in indexed:
+                status = "[+]"
+            elif rel not in current:
+                status = "[-]"
+            elif rel in latest:
+                data = (self.root / rel).read_bytes()
+                digest = hashlib.sha256(data).hexdigest()
+                status = "[M]" if digest != latest[rel] else "   "
+            else:
+                status = "   "
+
+            result[rel] = status
+
+        return result
 
     def add(self, relative_paths):
         state = self._load_state()
@@ -136,32 +173,6 @@ class Repository:
 
     def history(self):
         return self._load_state()["commits"]
-
-    def file_statuses(self):
-        """Возвращает статусы файлов относительно последнего коммита."""
-        current = set(self.list_files())
-        indexed = set(self.indexed_files())
-
-        history = self.history()
-        latest = history[0]["manifest"] if history else {}
-        tracked = set(latest)
-
-        result = {}
-        for rel in sorted(current | tracked):
-            if rel in indexed:
-                status = "[+]"
-            elif rel not in current:
-                status = "[-]"
-            elif rel in latest:
-                data = (self.root / rel).read_bytes()
-                digest = hashlib.sha256(data).hexdigest()
-                status = "[M]" if digest != latest[rel] else "   "
-            else:
-                status = "   "
-
-            result[rel] = status
-
-        return result
 
     def restore(self, commit_id):
         history = self.history()
