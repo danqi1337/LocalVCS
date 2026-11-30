@@ -65,3 +65,40 @@ class Repository:
         except OSError as exc:
             raise RepositoryError("Не удалось сохранить метаданные репозитория.") from exc
 
+    def list_files(self):
+        result = []
+        for p in self.root.rglob("*"):
+            if not p.is_file():
+                continue
+            try:
+                rel = p.relative_to(self.root)
+            except ValueError:
+                continue
+            if META_DIR in rel.parts:
+                continue
+            result.append(rel.as_posix())
+        return sorted(result)
+
+    def add(self, relative_paths):
+        state = self._load_state()
+        valid = set(self.list_files())
+        if state["commits"]:
+            valid.update(state["commits"][0]["manifest"])
+        indexed = set(state["index"])
+        for item in relative_paths:
+            if item not in valid:
+                raise RepositoryError(f"Файл не найден в проекте: {item}")
+            indexed.add(item)
+        state["index"] = sorted(indexed)
+        self._save_state(state)
+
+    def indexed_files(self):
+        return sorted(self._load_state()["index"])
+
+    def _store_object(self, data):
+        digest = hashlib.sha256(data).hexdigest()
+        target = self.objects / digest
+        if not target.exists():
+            target.write_bytes(data)
+        return digest
+
