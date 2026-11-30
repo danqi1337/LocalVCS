@@ -102,3 +102,38 @@ class Repository:
             target.write_bytes(data)
         return digest
 
+    def commit(self, message):
+        message = message.strip()
+        if not message:
+            raise RepositoryError("Введите описание коммита.")
+
+        state = self._load_state()
+        indexed = state["index"]
+        if not indexed:
+            raise RepositoryError("Сначала добавьте файлы в индекс.")
+
+        previous = state["commits"]
+        manifest = dict(previous[0]["manifest"]) if previous else {}
+
+        # Применяем только изменения, добавленные в индекс.
+        for rel in indexed:
+            path = self.root / rel
+            if path.is_file():
+                manifest[rel] = self._store_object(path.read_bytes())
+            else:
+                manifest.pop(rel, None)
+
+        commit_id = uuid.uuid4().hex[:12]
+        created = datetime.now().astimezone().isoformat(timespec="seconds")
+
+        state["commits"].insert(0, {
+            "id": commit_id, "message": message, "created_at": created,
+            "manifest": manifest,
+        })
+        state["index"] = []
+        self._save_state(state)
+        return commit_id
+
+    def history(self):
+        return self._load_state()["commits"]
+
