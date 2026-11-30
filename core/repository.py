@@ -1,0 +1,67 @@
+
+import hashlib
+import json
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+META_DIR = ".localvcs"
+STATE_NAME = "repository.json"
+OBJECTS_DIR = "objects"
+
+
+class RepositoryError(Exception):
+    pass
+
+
+class Repository:
+    def __init__(self, path):
+        self.root = Path(path).expanduser().resolve()
+        self.meta = self.root / META_DIR
+        self.state_path = self.meta / STATE_NAME
+        self.objects = self.meta / OBJECTS_DIR
+
+    @classmethod
+    def init(cls, path):
+        repo = cls(path)
+        if not repo.root.exists() or not repo.root.is_dir():
+            raise RepositoryError("Выбранная папка не существует.")
+        if repo.meta.exists():
+            raise RepositoryError("В этой папке уже есть LocalVCS-репозиторий.")
+        repo.objects.mkdir(parents=True)
+        repo._save_state({"commits": [], "index": []})
+        return repo
+
+    @classmethod
+    def open(cls, path):
+        repo = cls(path)
+        if not repo.state_path.is_file():
+            raise RepositoryError("В выбранной папке нет JSON-репозитория LocalVCS.")
+        repo._load_state()
+        return repo
+
+    def _load_state(self):
+        try:
+            state = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if not isinstance(state, dict):
+                raise ValueError("Invalid state")
+            if not isinstance(state.get("commits"), list) or not isinstance(state.get("index"), list):
+                raise ValueError("Invalid state")
+            if not all(isinstance(p, str) for p in state["index"]):
+                raise ValueError("Invalid index")
+            for commit in state["commits"]:
+                if not isinstance(commit, dict) or not all(isinstance(commit.get(k), str) for k in ("id", "message", "created_at")):
+                    raise ValueError("Invalid commit")
+                manifest = commit.get("manifest")
+                if not isinstance(manifest, dict) or not all(isinstance(v, str) and len(v) == 64 and all(c in "0123456789abcdef" for c in v) for v in manifest.values()):
+                    raise ValueError("Invalid manifest")
+            return state
+        except (OSError, ValueError) as exc:
+            raise RepositoryError("Не удалось прочитать метаданные репозитория.") from exc
+
+    def _save_state(self, state):
+        try:
+            self.state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError as exc:
+            raise RepositoryError("Не удалось сохранить метаданные репозитория.") from exc
+
