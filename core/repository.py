@@ -137,3 +137,29 @@ class Repository:
     def history(self):
         return self._load_state()["commits"]
 
+    def file_statuses(self):
+        """Возвращает статусы файлов относительно последнего коммита."""
+        current = set(self.list_files())
+        indexed = set(self.indexed_files())
+
+        history = self.history()
+        latest = history[0]["manifest"] if history else {}
+        tracked = set(latest)
+
+        result = {}
+        for rel in sorted(current | tracked):
+            if rel in indexed:
+                status = "[+]"
+            elif rel not in current:
+                status = "[-]"
+            elif rel in latest:
+                data = (self.root / rel).read_bytes()
+                digest = hashlib.sha256(data).hexdigest()
+                status = "[M]" if digest != latest[rel] else "   "
+            else:
+                status = "   "
+
+            result[rel] = status
+
+        return result
+
