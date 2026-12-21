@@ -9,6 +9,28 @@ from core.repository import Repository, RepositoryError
 
 
 class RepositoryTests(unittest.TestCase):
+    def test_restore_preserves_recreated_untracked_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            note = root / "note.txt"
+            note.write_text("first", encoding="utf-8")
+
+            repo = Repository.init(root)
+            repo.add(["note.txt"])
+            repo.commit("Первый снимок")
+
+            note.unlink()
+            repo.add(["note.txt"])
+            deletion = repo.commit("Удаление файла")
+
+            note.write_text("new file", encoding="utf-8")
+            repo.restore(deletion)
+
+            self.assertTrue(note.exists())
+            self.assertEqual(
+                note.read_text(encoding="utf-8"), "new file"
+            )
+
     def test_commit_and_restore(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -190,6 +212,139 @@ class RepositoryTests(unittest.TestCase):
             self.assertEqual(
                 other.read_text(encoding="utf-8"), "other"
             )
+
+
+    def test_restore_preserves_file_recreated_after_restoring_old_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "one.txt").write_text("one", encoding="utf-8")
+            repo = Repository.init(root)
+            repo.add(["one.txt"])
+            first = repo.commit("Первый")
+
+            note = root / "note.txt"
+            note.write_text("tracked", encoding="utf-8")
+            repo.add(["note.txt"])
+            repo.commit("Второй")
+
+            repo.restore(first)
+            self.assertFalse(note.exists())
+            note.write_text("untracked", encoding="utf-8")
+
+            repo = Repository.open(root)
+            repo.restore(first)
+            self.assertEqual(note.read_text(encoding="utf-8"), "untracked")
+
+    def test_commit_updates_tracked_paths_after_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            note = root / "note.txt"
+            note.write_text("first", encoding="utf-8")
+            repo = Repository.init(root)
+            repo.add(["note.txt"])
+            first = repo.commit("Первый")
+
+            note.unlink()
+            repo.add(["note.txt"])
+            deletion = repo.commit("Удаление")
+
+            repo.restore(first)
+            (root / "other.txt").write_text("other", encoding="utf-8")
+            repo.add(["other.txt"])
+            repo.commit("Другой файл")
+
+            state = json.loads(repo.state_path.read_text(encoding="utf-8"))
+            self.assertEqual(state["tracked_paths"], ["note.txt", "other.txt"])
+
+            repo = Repository.open(root)
+            repo.restore(deletion)
+            self.assertFalse(note.exists())
+            self.assertFalse((root / "other.txt").exists())
+
+    def test_commit_deletion_of_previously_restored_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            note = root / "note.txt"
+            note.write_text("first", encoding="utf-8")
+            repo = Repository.init(root)
+            repo.add(["note.txt"])
+            first = repo.commit("Первый")
+
+            note.unlink()
+            repo.add(["note.txt"])
+            repo.commit("Удаление")
+
+            repo.restore(first)
+            note.unlink()
+            self.assertEqual(repo.file_statuses()["note.txt"], "[-]")
+            repo.add(["note.txt"])
+            deletion = repo.commit("Повторное удаление")
+            note.write_text("untracked", encoding="utf-8")
+
+            repo.restore(deletion)
+            self.assertEqual(note.read_text(encoding="utf-8"), "untracked")
+
+    def test_restore_rejects_untracked_file_conflict_before_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            note = root / "note.txt"
+            note.write_text("first", encoding="utf-8")
+            repo = Repository.init(root)
+            repo.add(["note.txt"])
+            first = repo.commit("Первый")
+
+            note.unlink()
+            (root / "other.txt").write_text("other", encoding="utf-8")
+            repo.add(["note.txt", "other.txt"])
+            repo.commit("Замена файла")
+            note.write_text("untracked", encoding="utf-8")
+
+            before = repo.state_path.read_bytes()
+            with self.assertRaises(RepositoryError):
+                repo.restore(first)
+            self.assertEqual(note.read_text(encoding="utf-8"), "untracked")
+            self.assertEqual(
+                (root / "other.txt").read_text(encoding="utf-8"), "other"
+            )
+            self.assertEqual(repo.state_path.read_bytes(), before)
+
+    def test_restore_checks_missing_object_before_deleting_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            note = root / "note.txt"
+            note.write_text("first", encoding="utf-8")
+            repo = Repository.init(root)
+            repo.add(["note.txt"])
+            first = repo.commit("Первый")
+            digest = repo.history()[0]["manifest"]["note.txt"]
+
+            (root / "other.txt").write_text("other", encoding="utf-8")
+            repo.add(["other.txt"])
+            repo.commit("Второй")
+            (repo.objects / digest).unlink()
+
+            with self.assertRaises(RepositoryError):
+                repo.restore(first)
+            self.assertTrue((root / "other.txt").exists())
+
+    def test_legacy_state_without_tracked_paths_is_supported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            note = root / "note.txt"
+            note.write_text("first", encoding="utf-8")
+            repo = Repository.init(root)
+            repo.add(["note.txt"])
+            first = repo.commit("Первый")
+            state = json.loads(repo.state_path.read_text(encoding="utf-8"))
+            state.pop("tracked_paths")
+            repo.state_path.write_text(
+                json.dumps(state), encoding="utf-8"
+            )
+
+            repo = Repository.open(root)
+            repo.restore(first)
+            state = json.loads(repo.state_path.read_text(encoding="utf-8"))
+            self.assertEqual(state["tracked_paths"], ["note.txt"])
 
 
 if __name__ == "__main__":

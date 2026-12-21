@@ -1,4 +1,3 @@
-
 import hashlib
 import json
 import os
@@ -31,7 +30,7 @@ class Repository:
         if repo.meta.exists():
             raise RepositoryError("В этой папке уже есть LocalVCS-репозиторий.")
         repo.objects.mkdir(parents=True)
-        repo._save_state({"commits": [], "index": []})
+        repo._save_state({"commits": [], "index": [], "tracked_paths": []})
         return repo
 
     @classmethod
@@ -57,6 +56,25 @@ class Repository:
                 manifest = commit.get("manifest")
                 if not isinstance(manifest, dict) or not all(isinstance(v, str) and len(v) == 64 and all(c in "0123456789abcdef" for c in v) for v in manifest.values()):
                     raise ValueError("Invalid manifest")
+            # Поддержка репозиториев, созданных предыдущими версиями.
+            if "tracked_paths" not in state:
+                restored = next(
+                    (c for c in state["commits"]
+                     if c["id"] == state.get("restored_commit")), None
+                )
+                baseline = restored or (
+                    state["commits"][0] if state["commits"] else None
+                )
+                state["tracked_paths"] = (
+                    sorted(baseline["manifest"]) if baseline else []
+                )
+
+            if not isinstance(state["tracked_paths"], list) or not all(
+                isinstance(p, str) for p in state["tracked_paths"]
+            ):
+                raise ValueError("Invalid tracked paths")
+
+            state.pop("restored_commit", None)
             return state
         except (OSError, ValueError) as exc:
             raise RepositoryError("Не удалось прочитать метаданные репозитория.") from exc
@@ -93,14 +111,15 @@ class Repository:
     def file_statuses(self):
         """Возвращает статусы файлов относительно последнего коммита."""
         current = set(self.list_files())
-        indexed = set(self.indexed_files())
+        state = self._load_state()
+        indexed = set(state["index"])
 
-        history = self.history()
+        history = state["commits"]
         latest = history[0]["manifest"] if history else {}
-        tracked = set(latest)
+        tracked = set(latest) | set(state["tracked_paths"])
 
         result = {}
-        for rel in sorted(current | tracked):
+        for rel in sorted(current | tracked | indexed):
             if rel in indexed:
                 status = "[+]"
             elif rel not in current:
@@ -118,7 +137,7 @@ class Repository:
 
     def add(self, relative_paths):
         state = self._load_state()
-        valid = set(self.list_files())
+        valid = set(self.list_files()) | set(state["tracked_paths"])
         if state["commits"]:
             valid.update(state["commits"][0]["manifest"])
         indexed = set(state["index"])
@@ -152,13 +171,17 @@ class Repository:
         previous = state["commits"]
         manifest = dict(previous[0]["manifest"]) if previous else {}
 
+        tracked_paths = set(state["tracked_paths"])
+
         # Применяем только изменения, добавленные в индекс.
         for rel in indexed:
             path = self.root / rel
             if path.is_file():
                 manifest[rel] = self._store_object(path.read_bytes())
+                tracked_paths.add(rel)
             else:
                 manifest.pop(rel, None)
+                tracked_paths.discard(rel)
 
         commit_id = uuid.uuid4().hex[:12]
         created = datetime.now().astimezone().isoformat(timespec="seconds")
@@ -168,46 +191,92 @@ class Repository:
             "manifest": manifest,
         })
         state["index"] = []
+        state["tracked_paths"] = sorted(tracked_paths)
         self._save_state(state)
         return commit_id
 
     def history(self):
         return self._load_state()["commits"]
 
+    def _restore_path(self, relative_path):
+        path = Path(relative_path)
+        if (
+            path.is_absolute() or path.drive or not path.parts
+            or ".." in path.parts or META_DIR in path.parts
+        ):
+            raise RepositoryError("Недопустимый путь в снимке.")
+
+        target = self.root
+        for part in path.parts:
+            target = target / part
+            if target.is_symlink():
+                raise RepositoryError(
+                    f"Восстановление через символическую ссылку запрещено: "
+                    f"{relative_path}"
+                )
+
+        if self.root not in target.resolve().parents:
+            raise RepositoryError("Недопустимый путь в снимке.")
+        return target
+
     def restore(self, commit_id):
-        history = self.history()
+        state = self._load_state()
         selected = next(
-            (c for c in history if c["id"] == commit_id), None
+            (c for c in state["commits"] if c["id"] == commit_id), None
         )
 
         if selected is None:
             raise RepositoryError("Коммит не найден.")
 
-        tracked_paths = set()
-
-        for commit in history:
-            tracked_paths.update(commit["manifest"])
-
+        tracked_paths = set(state["tracked_paths"])
         target_manifest = selected["manifest"]
+        target_paths = set(target_manifest)
 
-        for rel in tracked_paths - set(target_manifest):
-            target = (self.root / rel).resolve()
-            if self.root not in target.parents:
-                raise RepositoryError("Недопустимый путь в снимке.")
-            if target.is_file() and not target.is_symlink():
-                target.unlink()
-
+        # Проверяем пути, объекты и конфликты до изменений файлов.
+        to_delete = [
+            self._restore_path(rel)
+            for rel in sorted(tracked_paths - target_paths)
+        ]
+        to_restore = []
         for rel, digest in target_manifest.items():
-            target = (self.root / rel).resolve()
-            if self.root not in target.parents:
-                raise RepositoryError("Недопустимый путь в снимке.")
+            target = self._restore_path(rel)
+            if target.exists() and (
+                rel not in tracked_paths or not target.is_file()
+            ):
+                raise RepositoryError(
+                    f"Восстановление перезапишет посторонний файл "
+                    f"или папку: {rel}"
+                )
+            for parent in target.parents:
+                if parent == self.root:
+                    break
+                if parent.exists() and not parent.is_dir():
+                    raise RepositoryError(
+                        f"Невозможно создать папку для файла: {rel}"
+                    )
 
             source = self.objects / digest
             if not source.is_file():
                 raise RepositoryError(f"Объект данных повреждён: {digest}")
+            to_restore.append((target, source))
 
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(source.read_bytes())
+        try:
+            # Удаляем только ранее отслеживаемые пути.
+            for target in to_delete:
+                if target.is_file():
+                    target.unlink()
+
+            for target, source in to_restore:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(source.read_bytes())
+        except OSError as exc:
+            raise RepositoryError(
+                "Не удалось восстановить файлы репозитория."
+            ) from exc
+
+        # Снимок не создаёт новый коммит, но меняет отслеживаемые пути.
+        state["tracked_paths"] = sorted(target_paths)
+        self._save_state(state)
 
     def read_commit_file(self, commit_id, relative_path):
         selected = next(
