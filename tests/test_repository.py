@@ -160,6 +160,37 @@ class RepositoryTests(unittest.TestCase):
             self.assertEqual(repo.state_path.read_bytes(), before)
             self.assertEqual(set(p.name for p in repo.meta.iterdir()), {"objects", "repository.json"})
 
+    def test_restore_deleted_file_again_preserves_untracked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            note = root / "note.txt"
+            note.write_text("first", encoding="utf-8")
+
+            repo = Repository.init(root)
+            repo.add(["note.txt"])
+            first = repo.commit("Первый снимок")
+
+            note.unlink()
+            repo.add(["note.txt"])
+            deletion = repo.commit("Удаление файла")
+
+            repo.restore(first)
+            self.assertTrue(note.exists())
+            self.assertEqual(
+                note.read_text(encoding="utf-8"), "first"
+            )
+
+            other = root / "other.txt"
+            other.write_text("other", encoding="utf-8")
+
+            repo.restore(deletion)
+
+            self.assertFalse(note.exists())
+            self.assertTrue(other.exists())
+            self.assertEqual(
+                other.read_text(encoding="utf-8"), "other"
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

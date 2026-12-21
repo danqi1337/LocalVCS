@@ -183,10 +183,14 @@ class Repository:
         if selected is None:
             raise RepositoryError("Коммит не найден.")
 
-        latest_manifest = history[0]["manifest"] if history else {}
+        tracked_paths = set()
+
+        for commit in history:
+            tracked_paths.update(commit["manifest"])
+
         target_manifest = selected["manifest"]
 
-        for rel in set(latest_manifest) - set(target_manifest):
+        for rel in tracked_paths - set(target_manifest):
             target = (self.root / rel).resolve()
             if self.root not in target.parents:
                 raise RepositoryError("Недопустимый путь в снимке.")
